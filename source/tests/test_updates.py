@@ -1,6 +1,7 @@
 from pathlib import Path
 from unittest import TestCase, mock
 import json
+import struct
 import tempfile
 import uuid
 import engine
@@ -95,6 +96,26 @@ class UpdateTests(TestCase):
             source, store, spec = self.prepare(Path(directory))
             with self.assertRaisesRegex(RuntimeError, 'Refusing cleanup'):
                 store._discard(store.root/'profile')
+            self.assert_account(store)
+
+    def test_split_renderer_update_keeps_main_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, store, spec = self.prepare(Path(directory))
+            main = source / 'resources/app.asar'
+            renderer = main.with_name('webview.asar')
+            main.rename(renderer)
+            raw = b'{"files":{}}'
+            padded = raw + b'\0' * (-len(raw) % 4)
+            main.write_bytes(struct.pack('<IIII', 4, len(padded) + 8, len(padded) + 4, len(raw)) + padded)
+            launcher = source / 'ChatGPT.exe'
+            launcher.write_bytes(launcher.read_bytes() + engine.sha(raw).encode())
+            original = engine.inventory(source)
+            with self.contexts(source, spec):
+                store.build({'Version': '9999.0.0.0'})
+            updated = engine.inventory(store.app_path())
+            self.assertEqual({name for name in original if original[name] != updated[name]},
+                             {'ChatGPT.exe', 'resources/webview.asar'})
+            self.assertEqual(engine.inventory(source), original)
             self.assert_account(store)
 
     def test_unsupported_structure_keeps_existing_copy(self):

@@ -58,12 +58,12 @@ function __customFloatingAssert(scope, identity) {
     throw Error("The active account changed");
 }
 function __customFloatingPending(scope, clientId) {
-  return scope.get(__PENDING__,clientId) != null || __IS_STREAMING__(scope.get(__STATUS__,clientId));
+  return __HAS_PENDING__(scope.get(__PENDING__,clientId)) || __CURRENT_TURN_ACTIVE__(scope,clientId);
 }
 function __customFloatingCurrentTitle(scope, tab) {
   const id = scope.get(__SERVER__,tab.clientId) ? tab.clientId : tab.serverId || tab.clientId;
   const local = scope.get(__HAS_TITLE__,id) ? scope.get(__TITLE__,id) : null;
-  return typeof local === "string" ? local : scope.query.snapshot(__QUERY__,tab.serverId).getData()?.title || tab.title;
+  return typeof local === "string" ? local : __QUERY_DATA__(scope,__QUERY__,tab.serverId)?.title || tab.title;
 }
 function __customFloatingQueue(owner, id, action) {
   const key = JSON.stringify([owner, id]);
@@ -83,8 +83,8 @@ function __customFloatingConversation(props) {
   const query = __READ__(__QUERY__, serverId || null);
   const hasLocalTitle = __READ__(__HAS_TITLE__,stateId), localTitle = __READ__(__TITLE__,stateId);
   const rawTitle = hasLocalTitle && typeof localTitle === "string" ? localTitle : query?.data?.title;
-  const submission = __READ__(__PENDING__,stateId), status = __READ__(__STATUS__,stateId);
-  const turnPending = submission != null || __IS_STREAMING__(status);
+  const submission = __READ__(__PENDING__,stateId), active = __TURN_ACTIVE__(stateId);
+  const turnPending = __HAS_PENDING__(submission) || active;
   const callbacks = __REACT__.useRef(props);
   callbacks.current = props;
   const alive = __REACT__.useRef(true), attempted = __REACT__.useRef(null);

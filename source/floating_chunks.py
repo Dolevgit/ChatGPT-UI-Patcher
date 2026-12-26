@@ -14,7 +14,9 @@ FACTORY = re.compile(
     rb'\(\s*[\w$]+,\s*[\w$]+,\s*[\w$]+\s*\)\s*\{'
 )
 SIDE_LOADER = re.compile(
-    rb'Promise\.all\(\[((?:[\w$]+\.e\(\d+\),?)+)\]\)\.then\(([\w$]+)\.bind\(\2,"([^"]+)"\)\)\)\.WorkSideChatContent\b'
+    rb'Promise\.all\(\[(?P<chunks>(?:[\w$]+\.e\(\d+\),?)+)\]\)\.then\('
+    rb'(?:(?P<bound>[\w$]+)\.bind\((?P=bound),"(?P<bound_id>[^"]+)"\)'
+    rb'|\(\)=>(?P<loader>[\w$]+)\("(?P<direct_id>[^"]+)"\))\)\)\.WorkSideChatContent\b'
 )
 
 
@@ -92,6 +94,16 @@ class Factory:
         module, key = ref
         return f'{self.load}({json.dumps(module)})[{json.dumps(key)}]'
 
+    def unary_import_chain(self, value):
+        refs = []
+        callee, args = call_parts(value)
+        while len(args) == 1 and self.ref(callee):
+            refs.append(self.ref(callee))
+            value = args[0]
+            callee, args = call_parts(value)
+        atom = self.ref(value)
+        return (tuple(refs), atom) if refs and atom else None
+
 
 class Chunks:
     def __init__(self):
@@ -104,7 +116,7 @@ class Chunks:
         self.history = []
 
     def scan(self, name, source):
-        chunk = CHUNK.search(source[:1024])
+        chunk = CHUNK.search(source)
         if not chunk:
             return
         self.chunks[name] = {int(id) for id in (chunk[1] or chunk[2]).split(b',')}
@@ -117,8 +129,12 @@ class Chunks:
         for match in FACTORY.finditer(source):
             self.files[match[1].decode()].append((name, match.start(1)))
         for match in SIDE_LOADER.finditer(source):
-            dependencies = tuple(int(i) for i in re.findall(rb'\.e\((\d+)\)', match[1]))
-            self.side_loads.add((match[3].decode(), dependencies))
+            loader = match['bound'] or match['loader']
+            chunks = match['chunks']
+            if any(name != loader for name in re.findall(rb'([\w$]+)\.e\(', chunks)):
+                continue
+            dependencies = tuple(int(i) for i in re.findall(rb'\.e\((\d+)\)', chunks))
+            self.side_loads.add(((match['bound_id'] or match['direct_id']).decode(), dependencies))
 
 
 def plan(read, chunks, template, host_template):
@@ -217,9 +233,9 @@ def plan(read, chunks, template, host_template):
             continue
         target = member(node.child_by_field_name('right'))
         if target and target[0] == side_param and target[1] in ('accountId', 'userId'):
-            hook, args = call_parts(decls.get(node.child_by_field_name('left').text.decode()))
-            if hook is not None and len(args) == 1 and side.ref(hook) and side.ref(args[0]):
-                identity[target[1]] = (side.ref(hook), side.ref(args[0]))
+            chain = side.unary_import_chain(decls.get(node.child_by_field_name('left').text.decode()))
+            if chain:
+                identity[target[1]] = chain
     if set(identity) != {'accountId', 'userId'}:
         raise UnsupportedPatch('Could not resolve the native panel identity gate', FEATURE)
 
@@ -277,7 +293,9 @@ def plan(read, chunks, template, host_template):
     for call, callee, args in calls(lookup):
         if len(args) == 2 and actions.ref(args[0]) and callee.type == 'member_expression':
             metadata[callee.child_by_field_name('property').text.decode()] = actions.ref(args[0])
-    server, query = metadata['get'], metadata['snapshot']
+    server = metadata['get']
+    query_method = require_one({'snapshot', 'getData'} & metadata.keys(), 'conversation query access')
+    query = metadata[query_method]
     selection = rename_decls[rename_props['previousTitle'].text.decode()]
     if selection.type != 'ternary_expression':
         raise UnsupportedPatch('Could not resolve the native live title', FEATURE)
@@ -300,12 +318,14 @@ def plan(read, chunks, template, host_template):
                           and starter.ref(call_parts(n.child_by_field_name('right'))[0])}, 'ordinary draft initializer')
 
     render_decls = declarations(render_fn.child_by_field_name('body'))
-    # Use the renderer's direct subscription, excluding imperative store
-    # reads that can shadow a namespace with the same short name.
-    reader = require_one({page.ref(callee) for value in render_decls.values()
-                          for callee, args in [call_parts(value)] if len(args) == 2
-                          and member(callee) and member(callee)[0] not in render_decls
-                          and page.ref(callee) and page.ref(args[0]) == server}, 'server-ID subscription hook')
+    readers = {page.ref(callee) for value in render_decls.values()
+               for callee, args in [call_parts(value)] if len(args) == 2
+               and member(callee) and member(callee)[0] not in render_decls
+               and page.ref(callee) and page.ref(args[0]) == server}
+    if not readers and query_method == 'getData':
+        readers = {page.ref(callee) for _, callee, args in calls(page_fn)
+                   if len(args) == 2 and page.ref(callee) and page.ref(args[0]) == query}
+    reader = require_one(readers, 'conversation subscription hook')
     turn = require_one((properties(node) for node in nodes(render_fn) if node.type == 'object'
                         and {'pendingSubmission', 'threadMapping', 'isStreaming'} <= properties(node).keys()), 'native turn status')
 
@@ -316,7 +336,10 @@ def plan(read, chunks, template, host_template):
         return None
 
     submission = turn['pendingSubmission']
+    if submission.type == 'identifier':
+        submission = render_decls[submission.text.decode()]
     prompt_atoms = set()
+    prompt_object = False
     for field in ('consequence', 'alternative'):
         branch = submission.child_by_field_name(field)
         if branch is not None and branch.type == 'object':
@@ -325,6 +348,11 @@ def plan(read, chunks, template, host_template):
                 atom = read_atom(render_decls.get(prompt.text.decode()))
                 if atom is not None:
                     prompt_atoms.add(atom)
+        elif branch is not None and branch.type == 'identifier':
+            atom = read_atom(render_decls.get(branch.text.decode()))
+            if atom is not None:
+                prompt_atoms.add(atom)
+                prompt_object = True
     condition = submission.child_by_field_name('condition')
     if not prompt_atoms and condition is not None:
         prompt_atoms = {atom for n in nodes(condition) if n.type == 'identifier'
@@ -356,7 +384,33 @@ def plan(read, chunks, template, host_template):
                 atom = read_atom(render_decls.get(args[0].text.decode()))
                 if atom:
                     statuses.add((page.ref(callee), atom))
-    streaming, status = require_one(statuses, 'native streaming status')
+    turn_modules = set()
+    if statuses:
+        streaming, status = require_one(statuses, 'native streaming status')
+        turn_modules.update((streaming[0], status[0]))
+        turn_active = f'(id=>(0,{side.render_ref(streaming)})((0,{side.render_ref(reader)})({side.render_ref(status)},id)))'
+        current_turn_active = f'((scope,id)=>(0,{side.render_ref(streaming)})(scope.get({side.render_ref(status)},id)))'
+    else:
+        thread_reads = set()
+        for statement in render_fn.child_by_field_name('body').named_children:
+            if statement.type not in ('lexical_declaration', 'variable_declaration'):
+                continue
+            for node in statement.named_children:
+                if node.type != 'variable_declarator':
+                    continue
+                pattern = node.child_by_field_name('name')
+                if pattern.type != 'object_pattern' or not {'serverConversationId', 'isTurnActive', 'threadMapping'} <= bindings(pattern).keys():
+                    continue
+                use, args = call_parts(node.child_by_field_name('value'))
+                if not page.ref(use) or len(args) != 1:
+                    continue
+                select, keys = call_parts(args[0])
+                if page.ref(select) and len(keys) == 2 and page.ref(keys[0]) and keys[1].type == 'identifier':
+                    thread_reads.add((page.ref(use), page.ref(select), page.ref(keys[0])))
+        use, select, atom = require_one(thread_reads, 'native thread activity subscription')
+        turn_modules.update(ref[0] for ref in (use, select, atom))
+        turn_active = f'(id=>(0,{side.render_ref(use)})((0,{side.render_ref(select)})({side.render_ref(atom)},id))?.isTurnActive)'
+        current_turn_active = f'((scope,id)=>scope.get({side.render_ref(atom)},id)?.isTurnActive)'
 
     rename_fn = action_module.exported_function(rename[1])
     updater = require_one({action_module.ref(callee) for call, _, _ in calls(rename_fn)
@@ -394,17 +448,26 @@ def plan(read, chunks, template, host_template):
     replacements = {'__REACT__': f'{side.load}({json.dumps(react_module)})',
                     '__JSX__': f'{side.load}({json.dumps(jsx_module)})',
                     '__SCOPE__': f'(0,{side.render_ref(scope_hook)})({side.render_ref(scope_atom)})',
+                    '__QUERY_DATA__': ('((scope,query,id)=>scope.query.snapshot(query,id).getData())'
+                                       if query_method == 'snapshot'
+                                       else '((scope,query,id)=>scope.query.getData(query,id))'),
+                    '__TURN_ACTIVE__': turn_active,
+                    '__CURRENT_TURN_ACTIVE__': current_turn_active,
+                    '__HAS_PENDING__': '(value=>value?.prompt!=null)' if prompt_object else '(value=>value!=null)',
                     '__MARKER__': json.dumps(MARKER), '__INITIALIZE__': ''}
     refs = {'__PROVIDER__': side.ref(provider), '__FRAME__': side.ref(frame), '__PATH__': path,
             '__RENDERER__': (page_id, render_export),
             '__CREATE__': create, '__RENAME__': rename, '__DELETE__': remove, '__SERVER__': server,
             '__QUERY__': query, '__HAS_TITLE__': has_title, '__TITLE__': title, '__READ__': reader,
-            '__PENDING__': pending, '__STATUS__': status, '__IS_STREAMING__': streaming,
+            '__PENDING__': pending,
             '__PROVISIONAL__': provisional, '__CONFIRM__': confirm}
-    for key, (hook, atom) in identity.items():
+    for key, (hooks, atom) in identity.items():
         label = 'ACCOUNT' if key == 'accountId' else 'USER'
         refs[f'__{label}_ATOM__'] = atom
-        replacements[f'__{label}__'] = f'(0,{side.render_ref(hook)})({side.render_ref(atom)})'
+        expression = side.render_ref(atom)
+        for hook in reversed(hooks):
+            expression = f'(0,{side.render_ref(hook)})({expression})'
+        replacements[f'__{label}__'] = expression
 
     # Follow the navigation hook used by the conversation page itself.
     page_decls = declarations(page_fn.child_by_field_name('body'))
@@ -428,8 +491,19 @@ def plan(read, chunks, template, host_template):
         top_level = declarations(toolbar.body)
         icon = require_one({(c[1], c[2].text.decode(), c[3]['asset'].text.decode()) for c in jsx_calls(fn)
                             if 'asset' in c[3] and c[3]['asset'].text.decode() in top_level}, 'temporary-chat icon')
-        button = require_one({c[2].text.decode() for c in jsx_calls(fn) if literal(c[3].get('color')) == 'ghostActive'
-                              and literal(c[3].get('size')) == 'toolbar'}, 'temporary-chat toolbar button')
+        buttons = {c[2].text.decode() for c in jsx_calls(fn) if literal(c[3].get('color')) == 'ghostActive'
+                   and literal(c[3].get('size')) == 'toolbar'}
+        if not buttons:
+            active = local_binding(fn, 'isTemporaryChat')
+            for _, _, component, props in jsx_calls(fn):
+                child = toolbar.functions.get(component.text.decode())
+                if child is None or set(props) != {'active', 'onClick'} or props['active'].text.decode() != active:
+                    continue
+                click = local_binding(child, 'onClick')
+                buttons.update(tag.text.decode() for _, _, tag, args in jsx_calls(child)
+                               if toolbar.ref(tag) and {'onClick', 'aria-label', 'disabled', 'uniform', 'children'} <= args.keys()
+                               and args['onClick'].text.decode() == click)
+        button = require_one(buttons, 'temporary-chat toolbar button')
         toolbar_factories[file, toolbar.id] = toolbar
         runtime, component, asset = icon
         append(toolbar, f"""
@@ -453,7 +527,7 @@ function __customFloatingPortal(props) {{return {side.load}({json.dumps(portal)}
     require_one(candidates(side_id), 'floating panel factory')
     append(side, additions)
 
-    modules = ({ref[0] for ref in refs.values()} | {hook[0] for hook, _ in identity.values()}
+    modules = ({ref[0] for ref in refs.values()} | turn_modules | {hook[0] for hooks, _ in identity.values() for hook in hooks}
                | {portal, react_module, jsx_module, scope_hook[0], scope_atom[0]})
     required_chunks = set(dependencies)
     for module in sorted(modules):
@@ -465,8 +539,14 @@ function __customFloatingPortal(props) {{return {side.load}({json.dumps(portal)}
     rows = []
     for file, fn in functions_at(chunks.history):
         try:
-            for key in ('conversationId', 'conversationOrigin', 'navigationState', 'statusState', 'title', 'route', 'href'):
+            for key in ('conversationOrigin', 'navigationState', 'title', 'route', 'href'):
                 local_binding(fn, key)
+            if b'stateConversationId' in fn.text:
+                for key in ('conversation', 'stateConversationId', 'status'):
+                    local_binding(fn, key)
+            else:
+                for key in ('conversationId', 'statusState'):
+                    local_binding(fn, key)
         except UnsupportedPatch:
             continue
         item = factory_for(file, fn)

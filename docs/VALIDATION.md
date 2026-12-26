@@ -1,5 +1,22 @@
 # Validation
 
+## App build 26.1218.51550 (2026-12-26)
+
+The installed Windows Store package reported version 26.1218.6710.0, and the
+Electron metadata identified app build 26.1218.51550. Patch preparation passed
+for each of the five options independently. The packaged EXE prepared all five
+together with six changed renderer bundles and passed its Tk GUI self-test.
+
+An isolated Create / update run with all five options passed the source, ASAR
+and file-inventory checks. It rebuilt `webview.asar` and retained the original
+`app.asar` hash. All six rewritten bundles passed `node --check`. The normal
+launcher opened a responding window with an isolated profile and Codex home.
+
+The root build passed 57 Python tests and the Node component checks. New
+regression coverage includes split archives, compiled product access and
+navigation, projected sidebar settings, and arrow-based lazy loading with
+nested identity subscriptions. Signed-in interactions were outside this check.
+
 ## App build 26.1117.41037 (2026-11-22)
 
 The installed Windows Store package reported version 26.1117.4957.0, and the

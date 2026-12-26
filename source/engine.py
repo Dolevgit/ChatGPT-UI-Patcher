@@ -84,9 +84,20 @@ def plan_patch(root):
         raise UnsupportedPatch('Could not prepare the product-selector change') from error
 
 
+def renderer_archive(root):
+    split = root / 'resources/webview.asar'
+    return split if no_links(split).is_file() else root / 'resources/app.asar'
+
+
+def application_archives(root):
+    main = root / 'resources/app.asar'
+    renderer = renderer_archive(root)
+    return (main,) if renderer == main else (main, renderer)
+
+
 def _plan_patch(root):
     matches = []
-    with (root / 'resources/app.asar').open('rb') as f:
+    with renderer_archive(root).open('rb') as f:
         tree, start, header_hash = header(f)
         if (root / 'ChatGPT.exe').read_bytes().count(header_hash.encode()) != 1:
             raise UnsupportedPatch('The archive integrity reference was not found')
@@ -108,6 +119,7 @@ def _plan_patch(root):
 
 def plan_changes(root, options):
     bundles = {}
+    archive = renderer_archive(root)
     try: tabs = plan_patch(root) if options['tabs'] else None
     except UnsupportedPatch as error:
         error.feature='tabs';raise
@@ -116,7 +128,7 @@ def plan_changes(root, options):
     floating_roots = {key: [] for key in ('ChatGptConversationPage', 'WorkSideChatContent', 'startNewConversation')}
     floating_roots['conversationActions'] = []
     floating_bundle = floating_chunks.Chunks() if options.get('floating_chat') else None
-    with (root / 'resources/app.asar').open('rb') as f:
+    with archive.open('rb') as f:
         tree, start, header_hash = header(f)
         if (root / 'ChatGPT.exe').read_bytes().count(header_hash.encode()) != 1:
             raise UnsupportedPatch('The archive integrity reference was not found')
@@ -138,12 +150,15 @@ def plan_changes(root, options):
                 edits.append({'start':tabs['start'],'end':tabs['end'],'replacement':replacement,'feature':'tabs'})
             candidate=(options['hide_gpt_projects'] or options['separate_recents']) and b'linkedProjectsOnly' in data and b'flatConversationHistory' in data
             candidate=candidate or ((options['hide_gpt_projects'] or options['bug_fixes']) and b'codexLocalAccessStatus' in data)
+            candidate=candidate or (options['bug_fixes'] and b'returnLocation' in data and b'switchToCodex' in data)
+            candidate=candidate or (options['hide_gpt_projects'] and (b'showProjectsInRecents' in data or b'sidebarElectron.projectsNavLink' in data))
+            candidate=candidate or (options['separate_recents'] and b'flatConversationHistory' in data and b'linkedChatGptProjectIdByLocalProjectId' in data)
             if candidate:
                 optional,found=sidebar_patch.discover(data,options);edits.extend(optional)
                 # Multiple chunks can register the same factory. Patch every
                 # copy and count the native navigation contract once.
                 if found['product_navigation'] == 1:
-                    factory = next(e.get('factory') for e in optional if e['feature'] == 'bug_fixes')
+                    factory = next((e['factory'] for e in optional if 'factory' in e and e['feature'] == 'bug_fixes'), None)
                     if factory is not None:
                         if factory in navigation_factories:
                             del found['product_navigation']
@@ -178,12 +193,17 @@ def plan_changes(root, options):
                 bundle['edits'].extend(edits)
             contracts['floating_chat'] = 1
     expected=[]
-    if options['hide_gpt_projects']:expected.extend([('hide_gpt_projects',key) for key in ['project_mode','project_layout','project_navigation','recent_expansion']])
-    if options['separate_recents']:expected.extend([('separate_recents','source_filter'),('separate_recents','source_filter_ui')])
+    if options['hide_gpt_projects']:
+        keys = ('project_projection', 'project_navigation') if contracts['project_projection'] else (
+            'project_mode', 'project_layout', 'project_navigation', 'recent_expansion')
+        expected.extend(('hide_gpt_projects', key) for key in keys)
+    if options['separate_recents']:
+        keys = ('projected_source_filter',) if contracts['projected_source_filter'] else ('source_filter', 'source_filter_ui')
+        expected.extend(('separate_recents', key) for key in keys)
     if options['bug_fixes']:expected.append(('bug_fixes','product_navigation'))
     for feature,key in expected:
         if contracts[key]!=1:raise UnsupportedPatch('One of the selected sidebar changes could not be identified uniquely',feature)
-    return {'headerHash':header_hash,'bundles':list(bundles.values()),'contracts':dict(contracts)}
+    return {'archive': archive.relative_to(root).as_posix(), 'headerHash':header_hash,'bundles':list(bundles.values()),'contracts':dict(contracts)}
 
 
 def no_links(path):

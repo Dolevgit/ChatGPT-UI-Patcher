@@ -2,6 +2,7 @@
 // remains controlled by the original inner ChatGPT experience selector.
 function __SELECTOR__(props) {
   const fixNavigation = __BUG_FIXES__;
+  const codexLocked = __CODEX_GATE__;
   const {
     codexAvailable,
     disabled,
@@ -12,7 +13,8 @@ function __SELECTOR__(props) {
   } = props;
   const makeTab = (label, target, unavailable) => {
     const selected = target === "codex" ? mode === "codex" : mode !== "codex";
-    const blocked = Boolean(disabled || unavailable || (!fixNavigation && onNewChat && !selected));
+    const home = onNewChat && selected;
+    const blocked = Boolean((disabled && !home) || unavailable || (!fixNavigation && onNewChat && !selected));
     return __JSX__.jsx("button", {
       type: "button",
       role: "tab",
@@ -21,9 +23,9 @@ function __SELECTOR__(props) {
       "data-custom-mode": target,
       disabled: blocked,
       title: unavailable ? "Codex is unavailable for this account or workspace" : label,
-      onClick: () => {
+      onClick: (event) => {
         if (blocked) return;
-        if (onNewChat && (selected || !fixNavigation)) onNewChat();
+        if (onNewChat && (selected || !fixNavigation)) onNewChat(event);
         else if (!selected) onModeSelect(target);
       },
       onKeyDown: (event) => {
@@ -74,6 +76,6 @@ function __SELECTOR__(props) {
       color: "inherit",
       WebkitAppRegion: "no-drag",
     },
-    children: [makeTab("ChatGPT", "work", false), makeTab("Codex", "codex", !codexAvailable)],
+    children: [makeTab("ChatGPT", "work", false), makeTab("Codex", "codex", !codexAvailable || codexLocked)],
   });
 }

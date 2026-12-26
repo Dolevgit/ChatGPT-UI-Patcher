@@ -107,6 +107,120 @@ def imported_mode_arrow(arrow, selector):
     return matches[0]
 
 
+def derived_sidebar_mode(ret):
+    """Find the mode key of a sidebar selector backed by a derived signal."""
+    callback = enclosing(ret, {'arrow_function'})
+    if callback is None or callback.parent.type != 'arguments':
+        return None
+    call = callback.parent.parent
+    callee = call.child_by_field_name('function')
+    if callee is None or callee.type != 'member_expression' or callee.child_by_field_name('property').text != b'derived$':
+        return None
+    outer = enclosing(call.parent, {'arrow_function'})
+    params = arrow_params(outer) if outer else []
+    if len(params) != 3 or params[1].type != 'identifier' or params[2].type != 'object_pattern' or outer.has_error:
+        return None
+    if callee.child_by_field_name('object').text != params[0].text or 'get' not in bindings(params[2]):
+        return None
+    return params[1].text.decode()
+
+
+def product_switch(fn):
+    """Locate the successful native mode change and its router dependencies."""
+    params = fn.child_by_field_name('parameters').named_children
+    if len(params) != 2 or any(p.type != 'identifier' for p in params):
+        return None
+    scope, target = (p.text.decode() for p in params)
+    body = fn.child_by_field_name('body')
+    if fn.has_error or not all(token in body.text for token in (
+            b'returnLocation', b'switchToCodex', b'CodexNavClicked')):
+        return None
+    locals_ = declarations(body)
+    transitions = []
+    for name, value in locals_.items():
+        if value is None or value.type != 'ternary_expression':
+            continue
+        test = value.child_by_field_name('condition')
+        same = value.child_by_field_name('consequence')
+        change = value.child_by_field_name('alternative')
+        if (test.type != 'binary_expression' or test.child_by_field_name('operator').text != b'==='
+                or test.child_by_field_name('right').text.decode() != target
+                or same.text != b'Promise.resolve()' or change.type != 'call_expression'):
+            continue
+        current = test.child_by_field_name('left').text.decode()
+        args = change.child_by_field_name('arguments').named_children
+        if current in locals_ and len(args) == 2 and args[0].text.decode() == scope and literal(
+                args[1].child_by_field_name('condition').child_by_field_name('left')
+                if args[1].type == 'ternary_expression' and args[1].child_by_field_name('condition').type == 'binary_expression'
+                else None) == 'work':
+            transitions.append((name, current))
+    routers = set()
+    locations = set()
+    for node in nodes(body):
+        if node.type == 'if_statement':
+            condition = node.child_by_field_name('condition')
+            if any(n.type == 'member_expression' and n.child_by_field_name('property').text == b'pathname'
+                   for n in nodes(condition)) and b'returnLocation' in node.text:
+                for n in nodes(condition):
+                    if n.type == 'member_expression' and n.child_by_field_name('property').text == b'pathname':
+                        name = n.child_by_field_name('object').text.decode()
+                        value = locals_.get(name)
+                        if value is not None and value.type == 'call_expression' and value.text.startswith(f'{scope}.get('.encode()):
+                            locations.add((name, value.text.decode()))
+        if node.type != 'call_expression':
+            continue
+        call = node.child_by_field_name('function')
+        if call.type != 'member_expression' or call.child_by_field_name('property').text != b'navigate':
+            continue
+        args = node.child_by_field_name('arguments').named_children
+        if len(args) == 2 and args[0].type == 'ternary_expression' and literal(args[0].child_by_field_name('consequence')) == '/':
+            router = call.text.decode()
+            if router.startswith(f'{scope}.get('):
+                routers.add(router)
+    identities = {}
+    for item in nodes(body):
+        if item.type != 'call_expression':
+            continue
+        call = item.child_by_field_name('function')
+        args = item.child_by_field_name('arguments').named_children
+        if len(args) == 1 and call.text.endswith(b'.get') and args[0].type == 'member_expression':
+            key = args[0].child_by_field_name('property').text.decode()
+            if key in ('chatGptAuthenticatedUserId$', 'chatGptAuthenticatedAccountId$'):
+                identities.setdefault(key, set()).add(args[0].text.decode())
+    if (len(transitions) != 1 or len(routers) != 1 or len(locations) != 1
+            or len(identities) != 2 or any(len(values) != 1 for values in identities.values())):
+        return None
+    promise, current = transitions[0]
+    location, read_location = next(iter(locations))
+    navigate = next(iter(routers))
+    account = next(iter(identities['chatGptAuthenticatedAccountId$']))
+    user = next(iter(identities['chatGptAuthenticatedUserId$']))
+    statement = next(n.parent for n in nodes(body) if n.type == 'variable_declarator'
+                     and n.child_by_field_name('name').text.decode() == promise and n.parent.parent == body)
+    return statement, f'''
+if({current}!=={target} && {read_location}==={location}){{
+  const account={scope}.get({account}),user={scope}.get({user});
+  if(account!=null && user!=null){{
+    let history=__customProductLocations.get({scope});
+    if(history?.account!==account || history?.user!==user){{
+      history={{account,user,locations:new Map()}};
+      __customProductLocations.set({scope},history);
+    }}
+    if({location}?.pathname && !/^\\/library(?:\\/|$)/.test({location}.pathname)){{
+      history.locations.set({current},{location});
+    }}
+    const ticket=history.ticket={{}};
+    {promise}.then(()=>{{
+      if(history.ticket!==ticket || {scope}.get({account})!==account || {scope}.get({user})!==user
+          || {read_location}!=={location})return;
+      const saved=history.locations.get({target});
+      {navigate}(saved ? saved.pathname+(saved.search??"")+(saved.hash??"") : "/",{{state:saved?.state}});
+    }},()=>{{}});
+  }}
+}}
+'''
+
+
 def discover(source, options):
     """Return edits and the individual contracts satisfied in this UI bundle."""
     root = parser().parse(source).root_node
@@ -116,6 +230,35 @@ def discover(source, options):
         edits.append({'start': node.start_byte, 'end': node.end_byte, 'replacement': replacement, 'feature': feature})
     def insert(offset, replacement, feature):
         edits.append({'start': offset, 'end': offset, 'replacement': replacement, 'feature': feature})
+
+    if options['separate_recents'] and b'linkedChatGptProjectIdByLocalProjectId' in source:
+        for ret, obj in returned_objects(root, source, b'flatConversationHistory'):
+            props = properties(obj)
+            if not {'source', 'mode', 'workVisibility', 'includeChatGptProjects', 'loadHistory',
+                    'linkedChatGptProjectIdByLocalProjectId', 'conversationFilter', 'flatConversationHistory'} <= props.keys():
+                continue
+            mode = derived_sidebar_mode(ret)
+            source_value = props['source']
+            filters = props['conversationFilter']
+            if mode is None or source_value.type != filters.type or source_value.type != 'identifier':
+                continue
+            native_source = source_value.text.decode()
+            native_filter = filters.text.decode()
+            product = f'({mode}==="codex"?"codex":{mode}==="chatgpt"?"chatgpt":{native_source})'
+            edit(source_value, f'{native_source}==="all"?{product}:{native_source}', 'separate_recents')
+            edit(filters, f'{mode}==="codex"?"tasks":{mode}==="chatgpt"?"chats":{native_filter}', 'separate_recents')
+            found['projected_source_filter'] += 1
+
+    if options['hide_gpt_projects'] and b'showProjectsInRecents' in source:
+        for ret, obj in returned_objects(root, source, b'showProjectSection'):
+            props = properties(obj)
+            if set(props) != {'grouping', 'mode', 'showProjectSection', 'showProjectsInRecents'}:
+                continue
+            mode = derived_sidebar_mode(ret)
+            if mode is None:
+                continue
+            insert(ret.start_byte, f'if({mode}==="chatgpt")return {{grouping:"list",mode:"list",showProjectSection:false,showProjectsInRecents:true}};', 'hide_gpt_projects')
+            found['project_projection'] += 1
 
     if options['hide_gpt_projects'] or options['separate_recents']:
         for ret, obj in returned_objects(root, source, b'conversationFilter'):
@@ -269,6 +412,25 @@ def discover(source, options):
             key, _ = containing_factory(fn)
             if key is not None and exported_factory_entry(key.parent)[1] is not None:
                 edits[-1]['factory'] = literal(key) or key.text.decode()
+        for match in re.finditer(rb'\breturnLocation\b', source):
+            node = root.descendant_for_byte_range(match.start(), match.end())
+            fn = enclosing(node, {'function_declaration'})
+            if fn is None or fn.start_byte in seen:
+                continue
+            seen.add(fn.start_byte)
+            key, factory = containing_factory(fn)
+            if key is None or exported_factory_entry(key.parent)[1] is None:
+                continue
+            result = product_switch(fn)
+            if result is None:
+                continue
+            statement, code = result
+            if b'__customProductLocations' in factory.text:
+                raise UnsupportedPatch('Could not bind product navigation history', 'bug_fixes')
+            insert(fn.start_byte, 'const __customProductLocations=new WeakMap();', 'bug_fixes')
+            insert(statement.end_byte, ';' + code, 'bug_fixes')
+            edits[-1]['factory'] = literal(key) or key.text.decode()
+            found['product_navigation'] += 1
     return edits,found
 
 

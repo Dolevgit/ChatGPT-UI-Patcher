@@ -20,7 +20,8 @@ not a claim that all child processes or Windows components are offline.
 The official installation is read-only input. The patcher does not take ownership, change ACLs,
 register a replacement MSIX, request elevation, or modify Store updates. Application program files
 are copied into `ChatGPT-UI-data/app` (or the preserved path of a previous custom copy).
-Only the copied launcher and UI archive are modified.
+Only the copied launcher and the archive containing the renderer bundles can be modified.
+On split-archive builds, the separate main archive is checked alongside the renderer archive.
 
 The custom ChatGPT browser profile is `ChatGPT-UI-data/profile`. It can contain login tokens;
 never upload the data directory, even when sharing a bug report. Updating program files keeps it.

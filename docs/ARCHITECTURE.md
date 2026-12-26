@@ -15,6 +15,10 @@ structural matching, not a promise that all future versions work.
 Project hiding resolves the sidebar grouping selector from the configuration's native read.
 When the selector is imported through a factory namespace, discovery follows that import and
 its export within the same chunk. ChatGPT's list override then applies to all native consumers.
+When the sidebar uses derived projections, the patch sets ChatGPT's grouping to a flat list
+and hides its project section through the native grouping selector. Separate recent chats uses
+the projected source and conversation filter. It preserves the source selected by the native
+capability checks when the combined source is unavailable.
 When multiple chunks register the same navigation factory, Bug fixes rewrites every copy.
 Preparation rejects distinct factories that independently match the navigation contract.
 
@@ -30,10 +34,17 @@ Preparation rejects distinct factories that independently match the navigation c
 An interrupted switch is recovered on the next operation. Profiles are outside replaced program
 files. Earlier release-directory layouts migrate without changing the existing executable path.
 There is no original backup or user-facing restore mode.
+Renderer bundles can live in `app.asar` or in a separate `webview.asar`. When the archives
+are split, only the renderer archive is rebuilt. Both archives and their launcher references
+are checked before activation.
 
 The Bug fixes launch environment points `CODEX_HOME` to existing external Codex data and keeps
 `CODEX_ELECTRON_USER_DATA_PATH` / `--user-data-dir` on the custom ChatGPT profile. Native product
 navigation restores a saved destination for each mode and retains access gating and new-chat fallback.
+When product selection uses an asynchronous mode preference update, the patch remembers the
+latest location per product, scope and signed-in identity for the current session. It restores
+the destination after the preference update succeeds if the user is still on the same location.
+The original access checks and native redirects run before this restoration.
 
 Original package signatures cannot be preserved after changing signed content. The tool does not
 re-sign a package or bypass source signature checks. Archive hash regeneration is integrity bookkeeping,
@@ -62,7 +73,8 @@ from its createPortal usage and imported factory assignment. Rendering into docu
 keeps fixed positioning outside transformed or clipped sidebar ancestors.
 `patches/floating-host.js` lazily loads the panel export. The ESM path uses a relative import
 of the native ChatGPT page module. The Rspack path loads the side-chat factory through the native
-loader and mounts the portal there. It uses the native page's existing renderer export so any
+loader and mounts the portal there. The loader handles promise callbacks emitted as either
+bound functions or arrow functions. It uses the native page's existing renderer export so any
 registered copy of the page factory can render the panel. An error boundary
 isolates lazy-loading failures from the main app. Original host props and children are retained.
 

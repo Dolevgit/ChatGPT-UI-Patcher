@@ -164,7 +164,8 @@ class Store:
             progress('Reading the installed version...')
             original = engine.inventory(source)
             size = sum((source / n).stat().st_size for n in original)
-            if shutil.disk_usage(self.root).free < size + (source / 'resources/app.asar').stat().st_size + 100*1024*1024:
+            rewrite_size = (source / plan['archive']).stat().st_size if plan else 0
+            if shutil.disk_usage(self.root).free < size + rewrite_size + 100*1024*1024:
                 raise RuntimeError('Not enough space for the updated app')
             stage = self.root / ('.build-' + uuid.uuid4().hex)
             stage.mkdir()
@@ -177,20 +178,24 @@ class Store:
                 engine.verify_source(package)
                 if plan:
                     progress('Applying selected changes...')
-                    archive = target / 'resources/app.asar'
+                    archive = target / plan['archive']
                     temporary = archive.with_suffix('.building')
-                    engine.patch_archive(source / 'resources/app.asar', temporary, target / 'ChatGPT.exe', plan)
+                    engine.patch_archive(source / plan['archive'], temporary, target / 'ChatGPT.exe', plan)
                     os.replace(temporary, archive)
                 progress('Updating the icon and checking files...')
                 try:
                     app_icon.replace(target / 'ChatGPT.exe', app_icon.source_icon(target))
                 except (RuntimeError, ValueError) as error:
                     raise engine.UnsupportedPatch('Could not update the copied app icon') from error
-                header_hash = engine.verify_archive(target / 'resources/app.asar')
-                if (target / 'ChatGPT.exe').read_bytes().count(header_hash.encode()) != 1:
-                    raise engine.UnsupportedPatch('Launcher integrity reference mismatch')
+                launcher = (target / 'ChatGPT.exe').read_bytes()
+                for archive in engine.application_archives(target):
+                    header_hash = engine.verify_archive(archive)
+                    if launcher.count(header_hash.encode()) != 1:
+                        raise engine.UnsupportedPatch('Launcher integrity reference mismatch: ' + archive.name)
                 files = engine.inventory(target)
-                allowed = {'ChatGPT.exe', 'resources/app.asar'}
+                allowed = {'ChatGPT.exe'}
+                if plan:
+                    allowed.add(plan['archive'])
                 if files.keys() != original.keys() or any(files[n] != h for n, h in original.items() if n not in allowed):
                     raise engine.UnsupportedPatch('Unexpected output change')
                 engine.atomic_json(stage / 'files.json', files)

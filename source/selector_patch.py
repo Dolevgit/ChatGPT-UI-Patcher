@@ -81,6 +81,42 @@ def exported_factory_entry(entry):
     return None, None
 
 
+def compiled_codex_gate(body, props, local_names):
+    modes = False
+    gates = set()
+    initializers = {}
+    for item in nodes(body):
+        if item.type == 'variable_declarator' and item.parent.parent == body:
+            name = item.child_by_field_name('name')
+            initializers[name.text] = item.child_by_field_name('value')
+        elif item.type == 'ternary_expression':
+            condition = item.child_by_field_name('condition')
+            choices = item.child_by_field_name('consequence')
+            fallback = item.child_by_field_name('alternative')
+            modes |= (condition.text.decode() == props['codexAvailable']
+                      and choices.type == fallback.type == 'array'
+                      and [literal(n) for n in choices.named_children] == ['work', 'codex']
+                      and [literal(n) for n in fallback.named_children] == ['work'])
+        elif item.type == 'pair' and item.child_by_field_name('key').text == b'disabled':
+            value = item.child_by_field_name('value')
+            if value.type != 'binary_expression' or value.child_by_field_name('operator').text != b'&&':
+                continue
+            test = value.child_by_field_name('left')
+            gate = value.child_by_field_name('right')
+            if (test.type == 'binary_expression' and test.child_by_field_name('operator').text == b'==='
+                    and literal(test.child_by_field_name('left')) == 'codex'
+                    and test.child_by_field_name('right').type == gate.type == 'identifier'):
+                gates.add(gate.text)
+    if not modes or len(gates) != 1:
+        return None
+    expression = initializers.get(next(iter(gates)))
+    if expression is None or expression.type != 'call_expression':
+        return None
+    if any(n.type == 'identifier' and n.text.decode() in local_names for n in nodes(expression)):
+        return None
+    return expression.text.decode()
+
+
 def analyze(source):
     tree = parser().parse(source)
     candidates = []
@@ -112,7 +148,7 @@ def analyze(source):
                     local_names.update(bound.values())
                     if value and params[0].type == 'identifier' and value.text == params[0].text:
                         props.update(bound)
-        required = {'codexAvailable', 'mode', 'disabled', 'onModeSelect', 'onNewChat', 'workModeAccess'}
+        required = {'codexAvailable', 'mode', 'disabled', 'onModeSelect', 'onNewChat'}
         if not required <= props.keys(): continue
         strings = {literal(n) for n in nodes(body) if n.type in ('string', 'template_string')}
         if not {'sidebarElectron.productMode.trigger', 'sidebarElectron.productMode.home'} <= strings: continue
@@ -134,10 +170,15 @@ def analyze(source):
                 mode = literal(args.named_children[0])
                 if mode in ('work', 'codex'):
                     mode_calls.setdefault(fn.text.decode(), set()).add(mode)
-        if len(runtimes) != 1 or not any({'work', 'codex'} <= modes for modes in mode_calls.values()): continue
+        gate = None
+        if 'showWorkBranding' in props:
+            excluded = local_names | ({params[0].text.decode()} if params[0].type == 'identifier' else set())
+            gate = compiled_codex_gate(body, props, excluded)
+        if len(runtimes) != 1 or (gate is None and ('workModeAccess' not in props
+                or not any({'work', 'codex'} <= modes for modes in mode_calls.values()))): continue
         runtime = next(iter(runtimes))
         if runtime in local_names or (params[0].type == 'identifier' and runtime == params[0].text.decode()): continue
-        candidates.append({'function': node.child_by_field_name('name').text.decode(), 'runtime': runtime,
+        candidates.append({'function': node.child_by_field_name('name').text.decode(), 'runtime': runtime, 'codexGate': gate,
                            'start': node.start_byte, 'end': node.end_byte,
                            'selectorSha256': hashlib.sha256(source[node.start_byte:node.end_byte]).hexdigest()})
     return candidates
@@ -149,9 +190,17 @@ def rewrite(source, plan, template):
     start, end = plan['start'], plan['end']
     if hashlib.sha256(source[start:end]).hexdigest() != plan['selectorSha256']:
         raise UnsupportedPatch('The product selector changed during preparation')
-    replacement = template.replace('__SELECTOR__', plan['function']).replace('__JSX__', plan['runtime']).replace('__BUG_FIXES__','true' if plan.get('fixNavigation') else 'false').encode('utf-8')
+    gate = plan.get('codexGate')
+    gate_helper = plan['function'] + '__customCodexGate'
+    if gate and re.search(rb'\b' + re.escape(gate_helper.encode()) + rb'\b', source):
+        raise UnsupportedPatch('Could not bind the native Codex gate')
+    replacement = template.replace('__SELECTOR__', plan['function']).replace('__JSX__', plan['runtime']).replace('__BUG_FIXES__','true' if plan.get('fixNavigation') else 'false')
+    replacement = replacement.replace('__CODEX_GATE__', f'{gate_helper}()' if gate else 'false')
+    if gate:
+        replacement += f'\nfunction {gate_helper}(){{return {gate};}}'
+    replacement = replacement.encode('utf-8')
     parsed = parser().parse(replacement)
     functions = [n for n in parsed.root_node.named_children if n.type == 'function_declaration']
-    if parsed.root_node.has_error or len(functions) != 1:
+    if parsed.root_node.has_error or len(functions) != (2 if gate else 1):
         raise UnsupportedPatch('Could not construct the tabs component')
     return source[:start] + replacement + b'\n' + source[end:]

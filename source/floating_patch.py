@@ -279,6 +279,7 @@ def plan(read, roots, template, host_template):
         raise UnsupportedPatch('Missing regular conversation metadata atoms', FEATURE)
     replacements['__SERVER__'] = add_import(*atoms['get'])
     replacements['__QUERY__'] = add_import(*atoms['snapshot'])
+    replacements['__QUERY_DATA__'] = '((scope,query,id)=>scope.query.snapshot(query,id).getData())'
     readers = set()
     for _, callee, args in calls(render_fn):
         if callee.type == 'identifier' and len(args) == 2 and args[0].type == 'identifier':
@@ -301,6 +302,7 @@ def plan(read, roots, template, host_template):
             atom=read_atom(render_declarations.get(node.text.decode()))
             if atom:pending.add(atom)
     replacements['__PENDING__']=add_import(*require_one(pending,'pending submission atom'))
+    replacements['__HAS_PENDING__'] = '(value=>value!=null)'
     statuses=set()
     def status_source(value,seen=()):
         if value is None:return
@@ -327,8 +329,10 @@ def plan(read, roots, template, host_template):
         streaming_value=streaming_value.child_by_field_name('right')
     status_source(streaming_value)
     streaming,status=require_one(statuses,'native in-progress status helper')
-    replacements['__IS_STREAMING__']=add_import(*streaming)
-    replacements['__STATUS__']=add_import(*status)
+    stream_reader = add_import(*streaming)
+    status_atom = add_import(*status)
+    replacements['__TURN_ACTIVE__'] = f"(id=>{stream_reader}({replacements['__READ__']}({status_atom},id)))"
+    replacements['__CURRENT_TURN_ACTIVE__'] = f'((scope,id)=>{stream_reader}(scope.get({status_atom},id)))'
     confirmations = set(c[2].text.decode() for fn in page.functions.values() for c in jsx_calls(fn)
                         if {'open','onOpenChange','isDeleting','onConfirm','title'} <= c[3].keys())
     replacements['__CONFIRM__'] = require_one(confirmations, 'native delete confirmation')
@@ -467,14 +471,30 @@ def plan(read, roots, template, host_template):
 
 def history_edits(sidebar_fn, sidebar_row):
     edits = []
-    title = sidebar_row[3]['title'].text
-    for _, _, _, props in jsx_calls(sidebar_fn):
+    row, _, _, row_props = sidebar_row
+    title = row_props['title'].text
+    raw = row_props['ariaLabel'].text
+    if raw != title:
+        # Compiled rows can pass a formatted render value and keep a separate
+        # plain title for accessibility and the hover card.
+        derived = [n for n in nodes(sidebar_fn) if n.type == 'assignment_expression'
+                   and n.child_by_field_name('left').text == title
+                   and n.child_by_field_name('right').type == 'call_expression'
+                   and [arg.text for arg in n.child_by_field_name('right').child_by_field_name('arguments').named_children] == [raw]]
+        require_one(derived, 'formatted history title')
+    for call, _, _, props in jsx_calls(sidebar_fn):
         for key in ('title','ariaLabel'):
             value = props.get(key)
-            if value is None or value.text != title: continue
-            helper = '__customFloatingHistoryText'
-            if key == 'title' and {'ariaLabel','onClick','renderActions','statusState'} <= props.keys(): helper='__customFloatingHistoryTitle'
-            replacement = helper+'('+value.text.decode()+')'
+            if value is None:
+                continue
+            if key == 'title' and call == row:
+                replacement = f'__customFloatingHistoryTitle({raw.decode()})'
+                if raw != title:
+                    replacement = f'(__customFloatingHistoryText({raw.decode()})==={raw.decode()}?{title.decode()}:{replacement})'
+            elif value.text == raw:
+                replacement = f'__customFloatingHistoryText({raw.decode()})'
+            else:
+                continue
             if value.type == 'shorthand_property_identifier': replacement=key+':'+replacement
             edits.append(dict(start=value.start_byte,end=value.end_byte,replacement=replacement,feature=FEATURE))
     return edits

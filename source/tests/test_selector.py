@@ -8,6 +8,29 @@ FIXTURES = Path(__file__).parent / 'fixtures'
 
 
 class SelectorTests(TestCase):
+    def test_compiled_menu_preserves_native_codex_lock(self):
+        source = b'''
+        export const modules = { product(module, out, load) {
+          const J = load("jsx"), R = load("runtime"), feature = load("state");
+          function Selector(props) {
+            const {codexAvailable: enabled, disabled, mode, onModeSelect: select,
+                   onNewChat: home, showWorkBranding} = props;
+            const locked = R.useValue(feature.locked);
+            if (home) return J.jsx("button", {label:"sidebarElectron.productMode.home", onClick:home});
+            return J.jsx("div", {label:"sidebarElectron.productMode.trigger", children:
+              (enabled ? ["work","codex"] : ["work"]).map(mode =>
+                J.jsx("button", {disabled:"codex"===mode && locked, onClick:()=>select(mode)}))});
+          }
+        }};
+        '''
+        plan, = selector_patch.analyze(source)
+        plan['uiHash'] = hashlib.sha256(source).hexdigest()
+        template = (FIXTURES.parent.parent / 'patches/mode-tabs.js').read_text()
+        result = selector_patch.rewrite(source, plan, template)
+        self.assertIn(b'return R.useValue(feature.locked);', result)
+        self.assertIn(b'const codexLocked = Selector__customCodexGate()', result)
+        self.assertEqual(selector_patch.analyze(source.replace(b'R.useValue(feature.locked)', b'props.locked')), [])
+
     def test_discovers_old_and_moved_new_component(self):
         for name, function, runtime in [('original-selector.js','R7c','i3'),('new-selector.js','DIn','_X')]:
             with self.subTest(name=name):

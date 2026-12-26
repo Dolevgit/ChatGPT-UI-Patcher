@@ -140,6 +140,15 @@ class FloatingChunksTests(TestCase):
         self.assertIn(b'__customFloatingPanel:()=>__customFloatingPortal', side)
         self.assertIn(b'load("chat")["Render"]', side)
 
+    def test_arrow_loader_after_license_header_and_nested_identity_hooks(self):
+        entry = b'/*!' + 1500 * b'x' + b'*/\n' + CHUNK
+        entry = entry.replace(b'load.bind(load,"side")', b'()=>load("side")')
+        entry = entry.replace(b'(0,J.useAtom)(J.account)', b'J.useAtom(J.select(J.account))')
+        entry = entry.replace(b'scope.query.snapshot(J.query,server).getData()', b'scope.query.getData(J.query,server)')
+        patched = self.plan(entry)['webview/main.js']
+        self.assertIn(b'(0,load("base")["useAtom"])((0,load("base")["select"])(load("base")["account"]))', patched)
+        self.assertIn(b'=>scope.query.getData(query,id)', patched)
+
     def test_wraps_anonymous_provider_in_direct_factory_export(self):
         # Rspack can register the direct export before initializing the runtime.
         direct = b'''
